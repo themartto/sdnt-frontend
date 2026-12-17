@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
+import { isObject, isStringArray } from "@/lib/api"
+import { useLookup } from "@/lib/use-lookup"
 import { ShieldCheck, ShieldX } from "lucide-react"
 
 interface ApiResponse {
@@ -16,11 +18,56 @@ function parseCN(dn: string): string {
   return m?.[1] ?? dn
 }
 
-function daysUntil(dateStr: string): number {
-  return Math.floor((new Date(dateStr).getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+const DAY_MS = 86_400_000
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+]
+
+function parseCertificateDate(value: string): number {
+  // The API also returns OpenSSL dates, which are outside JavaScript's standard date format.
+  const parts =
+    /^([A-Z][a-z]{2}) +([0-9]{1,2}) (\d{2}:\d{2}:\d{2}) (\d{4}) ([+-]\d{2}:\d{2}|GMT)$/.exec(
+      value
+    )
+  if (!parts) return Date.parse(value)
+  const [, month, day, time, year, zone] = parts
+  const monthNumber = String(MONTHS.indexOf(month) + 1).padStart(2, "0")
+  return Date.parse(
+    `${year}-${monthNumber}-${day.padStart(2, "0")}T${time}${zone === "GMT" ? "Z" : zone}`
+  )
 }
 
-function getSeverity(days: number, expired: boolean): "destructive" | "yellow" | "green" {
+function isSslResponse(value: unknown): value is ApiResponse {
+  return (
+    isObject(value) &&
+    typeof value.subject === "string" &&
+    typeof value.issuer === "string" &&
+    typeof value.not_before === "string" &&
+    Number.isFinite(parseCertificateDate(value.not_before)) &&
+    typeof value.not_after === "string" &&
+    Number.isFinite(parseCertificateDate(value.not_after)) &&
+    typeof value.serial === "string" &&
+    typeof value.is_expired === "boolean" &&
+    isStringArray(value.sans)
+  )
+}
+
+function getSeverity(
+  days: number,
+  expired: boolean
+): "destructive" | "yellow" | "green" {
   if (expired || days <= 14) return "destructive"
   if (days <= 30) return "yellow"
   return "green"
@@ -28,127 +75,193 @@ function getSeverity(days: number, expired: boolean): "destructive" | "yellow" |
 
 function expiryColor(days: number, expired: boolean): string {
   const s = getSeverity(days, expired)
-  return s === "destructive" ? "text-destructive" : s === "yellow" ? "text-yellow-500" : "text-green-500"
+  return s === "destructive"
+    ? "text-destructive"
+    : s === "yellow"
+      ? "text-yellow-500"
+      : "text-green-500"
 }
 
 function barColor(days: number, expired: boolean): string {
   const s = getSeverity(days, expired)
-  return s === "destructive" ? "bg-destructive" : s === "yellow" ? "bg-yellow-500" : "bg-green-500"
+  return s === "destructive"
+    ? "bg-destructive"
+    : s === "yellow"
+      ? "bg-yellow-500"
+      : "bg-green-500"
 }
 
 interface SslCheckerProps {
   domain: string
 }
 
-type SslState =
-  | { status: "idle" }
-  | { status: "error"; domain: string; message: string }
-  | { status: "ok"; domain: string; data: ApiResponse }
-
 export function SslChecker({ domain }: SslCheckerProps) {
-  const [state, setState] = useState<SslState>({ status: "idle" })
+  const [now] = useState(Date.now)
+  const state = useLookup(
+    domain ? `/ssl?${new URLSearchParams({ domain })}` : null,
+    isSslResponse
+  )
 
-  useEffect(() => {
-    if (!domain) return
-    const controller = new AbortController()
-    fetch(`${import.meta.env.VITE_API_URL}/ssl?domain=${encodeURIComponent(domain)}`, { signal: controller.signal })
-      .then((r) => r.json())
-      .then((d: ApiResponse | { error: string }) => {
-        if ("error" in d) setState({ status: "error", domain, message: d.error })
-        else setState({ status: "ok", domain, data: d })
-      })
-      .catch((e) => { if (e.name !== "AbortError") setState({ status: "error", domain, message: e.message }) })
-    return () => controller.abort()
-  }, [domain])
-
-  const fetchedDomain = state.status !== "idle" ? state.domain : null
-  const isLoading = !!domain && fetchedDomain !== domain
-
-  if (isLoading) return <p className="text-sm text-muted-foreground">Fetching SSL certificate…</p>
-  if (state.status === "error") return <p className="text-sm text-destructive">Error: {state.message}</p>
-  if (state.status !== "ok") return <p className="text-sm text-muted-foreground">Enter a domain and click Search.</p>
+  if (state.status === "loading")
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Fetching SSL certificate…
+      </p>
+    )
+  if (state.status === "error")
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        {state.message}
+      </p>
+    )
+  if (state.status === "idle")
+    return (
+      <p className="text-sm text-muted-foreground">
+        Enter a domain and click Search.
+      </p>
+    )
 
   const { data } = state
-  const days = daysUntil(data.not_after)
-  const totalDays = Math.max(
-    Math.floor((new Date(data.not_after).getTime() - new Date(data.not_before).getTime()) / (1000 * 60 * 60 * 24)),
-    1,
-  )
-  const pct = Math.max(0, Math.min(100, Math.round((days / totalDays) * 100)))
-  const secure = !data.is_expired
+  const validFrom = parseCertificateDate(data.not_before)
+  const validUntil = parseCertificateDate(data.not_after)
+  const remaining = validUntil - now
+  const expired = data.is_expired || remaining <= 0
+  const notYetValid = !expired && now < validFrom
+  const validNow = !expired && !notYetValid
+  const days = expired
+    ? Math.floor(Math.abs(remaining) / DAY_MS)
+    : Math.ceil(remaining / DAY_MS)
+  const displayedDays = notYetValid
+    ? Math.ceil((validFrom - now) / DAY_MS)
+    : days
+  const dayLabel = displayedDays === 1 ? "day" : "days"
+  const totalTime = Math.max(validUntil - validFrom, 1)
+  const pct = validNow
+    ? Math.min(100, Math.round((remaining / totalTime) * 100))
+    : 0
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-5">
-      <div className={[
-        "flex items-center gap-3 rounded-2xl border p-4",
-        secure
-          ? "border-green-500/30 bg-green-500/10"
-          : "border-destructive/30 bg-destructive/10",
-      ].join(" ")}>
-        {secure
-          ? <ShieldCheck className="size-8 shrink-0 text-green-500" />
-          : <ShieldX className="size-8 shrink-0 text-destructive" />}
+      <div
+        className={[
+          "flex items-center gap-3 rounded-2xl border p-4",
+          validNow
+            ? "border-green-500/30 bg-green-500/10"
+            : "border-destructive/30 bg-destructive/10",
+        ].join(" ")}
+      >
+        {validNow ? (
+          <ShieldCheck className="size-8 shrink-0 text-green-500" />
+        ) : (
+          <ShieldX className="size-8 shrink-0 text-destructive" />
+        )}
         <div>
-          <div className="flex items-center gap-2">
-            <span className={`text-lg font-bold ${secure ? "text-green-500" : "text-destructive"}`}>
-              {secure ? "SECURE" : "EXPIRED"}
-            </span>
-            <span className={`rounded-full px-2 py-0.5 text-xs font-medium text-white ${secure ? "bg-green-500" : "bg-destructive"}`}>
-              {secure ? "Valid Certificate" : "Certificate Expired"}
-            </span>
-          </div>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            {secure ? "SSL certificate is valid and properly configured" : "This certificate has expired"}
+          <h2
+            className={`text-lg font-bold ${validNow ? "text-primary dark:text-green-400" : "text-destructive"}`}
+          >
+            {expired
+              ? "Certificate expired"
+              : notYetValid
+                ? "Certificate not yet valid"
+                : "Certificate within validity period"}
+          </h2>
+          <p className="mt-0.5 text-sm break-all text-muted-foreground">
+            {domain}
           </p>
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Subject</span>
-          <p className="mt-1 font-mono text-sm font-medium text-foreground">{parseCN(data.subject)}</p>
-          <p className="mt-0.5 text-xs text-muted-foreground">{data.subject}</p>
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Subject
+          </span>
+          <p className="mt-1 font-mono text-sm font-medium wrap-anywhere text-foreground">
+            {parseCN(data.subject)}
+          </p>
+          <p className="mt-0.5 text-xs wrap-anywhere text-muted-foreground">
+            {data.subject}
+          </p>
         </div>
         <div className="rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Issuer</span>
-          <p className="mt-1 text-sm font-medium text-foreground">{parseCN(data.issuer)}</p>
-          <p className="mt-0.5 text-xs text-muted-foreground truncate">{data.issuer}</p>
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Issuer
+          </span>
+          <p className="mt-1 text-sm font-medium wrap-anywhere text-foreground">
+            {parseCN(data.issuer)}
+          </p>
+          <p className="mt-0.5 text-xs wrap-anywhere text-muted-foreground">
+            {data.issuer}
+          </p>
         </div>
         <div className="rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Valid From</span>
-          <p className="mt-1 text-sm font-medium text-foreground">{data.not_before}</p>
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Valid From
+          </span>
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {data.not_before}
+          </p>
         </div>
         <div className="rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Valid Until</span>
-          <p className="mt-1 text-sm font-medium text-foreground">{data.not_after}</p>
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Valid Until
+          </span>
+          <p className="mt-1 text-sm font-medium text-foreground">
+            {data.not_after}
+          </p>
         </div>
-        <div className="col-span-2 rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            {data.is_expired ? "Expired" : "Days Remaining"}
+        <div className="rounded-xl border border-border bg-card p-4 sm:col-span-2">
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            {expired
+              ? "Expired"
+              : notYetValid
+                ? "Time Until Valid"
+                : "Days Remaining"}
           </span>
           <div className="mt-2 flex items-center gap-3">
-            <div className="h-2 flex-1 overflow-hidden rounded-full bg-muted">
+            <div
+              aria-hidden="true"
+              className="h-2 flex-1 overflow-hidden rounded-full bg-muted"
+            >
               <div
-                className={`h-full rounded-full transition-all ${barColor(days, data.is_expired)}`}
+                className={`h-full rounded-full transition-all ${barColor(days, !validNow)}`}
                 style={{ width: `${pct}%` }}
               />
             </div>
-            <span className={`tabular-nums text-sm font-bold ${expiryColor(days, data.is_expired)}`}>
-              {data.is_expired ? `${Math.abs(days)} days ago` : `${days} days`}
+            <span
+              className={`text-sm font-bold tabular-nums ${expiryColor(days, !validNow)}`}
+            >
+              {expired && days === 0
+                ? "Less than a day ago"
+                : `${displayedDays} ${dayLabel}${expired ? " ago" : ""}`}
             </span>
           </div>
         </div>
-        <div className="col-span-2 rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Subject Alternative Names</span>
+        <div className="rounded-xl border border-border bg-card p-4 sm:col-span-2">
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Subject Alternative Names
+          </span>
           <div className="mt-2 flex flex-wrap gap-2">
-            {data.sans.map((san) => (
-              <span key={san} className="rounded bg-muted px-2 py-1 font-mono text-xs text-muted-foreground">{san}</span>
+            {data.sans.length === 0 && (
+              <span className="text-sm text-muted-foreground">None listed</span>
+            )}
+            {[...new Set(data.sans)].map((san) => (
+              <span
+                key={san}
+                className="max-w-full rounded bg-muted px-2 py-1 font-mono text-xs break-all text-muted-foreground"
+              >
+                {san}
+              </span>
             ))}
           </div>
         </div>
-        <div className="col-span-2 rounded-xl border border-border bg-card p-4">
-          <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Serial Number</span>
-          <p className="mt-1 font-mono text-xs text-foreground/80 break-all">{data.serial}</p>
+        <div className="rounded-xl border border-border bg-card p-4 sm:col-span-2">
+          <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+            Serial Number
+          </span>
+          <p className="mt-1 font-mono text-xs break-all text-foreground/80">
+            {data.serial}
+          </p>
         </div>
       </div>
     </div>
